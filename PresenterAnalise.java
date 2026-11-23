@@ -23,7 +23,7 @@ public final class PresenterAnalise {
     }
     
     public void aoCompilar(){ 
-        analisar(" — análise léxica concluída");
+        analisar(" — análise concluída");
     }
 
     public void aoCarregarExemplo(){ 
@@ -46,15 +46,26 @@ public final class PresenterAnalise {
     }
 
     // Roda o parser sobre os tokens do léxico e junta as mensagens, ordenadas por posição.
+    // A tabela de símbolos traz primeiro os declarados pelo programa (com tipo e escopo)
+    // e depois as palavras reservadas e operadores do léxico.
     // Se o parser falhar de forma inesperada, a análise léxica continua aparecendo.
     private ResultadoAnalise acrescentarSintaxe(ResultadoAnalise lexico) {
         List<Mensagem> todas = new ArrayList<>(lexico.getMensagens());
+        List<Simbolo> simbolos = new ArrayList<>();
         try {
-            todas.addAll(new AnalisadorSintatico(lexico.getTokens(), lexico.getMensagens()).analisar());
+            AnalisadorSintatico sintatico = new AnalisadorSintatico(lexico.getTokens(), lexico.getMensagens());
+            todas.addAll(sintatico.analisar());
+            simbolos.addAll(sintatico.getSimbolos());          // declarados: com tipo e escopo
         } catch (Throwable falha) {
+            falha.printStackTrace();
             return lexico;
         }
+        for (Simbolo s : lexico.getSimbolos()) {               // palavras reservadas, operadores, pontuação
+            if (s.getCategoria() != Categoria.IDENTIFICADOR) {
+                simbolos.add(s);
+            }
+        }
         todas.sort(Comparator.comparingInt(Mensagem::getInicio));
-        return new ResultadoAnalise(lexico.getTokens(), todas, lexico.getSimbolos());
+        return new ResultadoAnalise(lexico.getTokens(), todas, simbolos);
     }
 }

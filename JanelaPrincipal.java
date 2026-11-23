@@ -12,7 +12,8 @@ public final class JanelaPrincipal implements VisaoEditor, VisaoResultados {
     private final DefaultListModel<Mensagem> modeloMensagens = new DefaultListModel<>();
     private final JList<Mensagem> listaMensagens = new JList<>(modeloMensagens);
     private final DefaultTableModel modeloTokens = new DefaultTableModel(new String[]{"Token", "Lexema", "Lin", "Col", "Atributo"}, 0);
-    private final DefaultTableModel modeloSimbolos = new DefaultTableModel(new String[]{"Símbolo", "Categoria", "1ª linha"}, 0);
+    private final DefaultTableModel modeloSimbolos =
+        new DefaultTableModel(new String[]{"Símbolo", "Categoria", "Tipo", "Escopo", "1ª linha"}, 0);
     private final JLabel rotuloStatus = new JLabel(" ");
     private final PintorSublinhadoOndulado pintorErro = new PintorSublinhadoOndulado(Color.RED);
     private final PintorSublinhadoOndulado pintorAviso = new PintorSublinhadoOndulado(new Color(230, 140, 0));
@@ -136,11 +137,12 @@ public final class JanelaPrincipal implements VisaoEditor, VisaoResultados {
         }
     }
 
-    @Override 
+    @Override
     public void exibirSimbolos(List<Simbolo> simbolos){
         modeloSimbolos.setRowCount(0);
         for (Simbolo s : simbolos){
-            modeloSimbolos.addRow(new Object[]{s.getNome(), s.getCategoria(), s.getPrimeiraLinha()});
+            modeloSimbolos.addRow(new Object[]{s.getNome(), s.getCategoria(),
+                s.getTipo() == Tipo.VAZIO ? "-" : s.getTipo(), s.getEscopo(), s.getPrimeiraLinha()});
         }
     }
     @Override 

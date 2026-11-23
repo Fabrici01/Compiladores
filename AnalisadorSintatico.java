@@ -1,5 +1,8 @@
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public class AnalisadorSintatico {
@@ -10,6 +13,10 @@ public class AnalisadorSintatico {
     private int indice = 0;
     private boolean panico = false;
     private int profundidade = 0;
+    private int lacos = 0;                    // quantos WHILE/REPEAT/FOR estão abertos
+    private Simbolo subprogramaAtual = null;  // procedimento ou função em análise
+    private boolean retornoAtribuido = false; // a função atual recebeu valor de retorno?
+    private int errosSintaticos = 0;
     private static Set<String> INICIO_EXPRESSAO = Set.of("(", "+", "-", "ID", "LITERAL", "NUM");
     private static Set<String> INICIO_INSTRUCAO = Set.of("ID", "IF", "WHILE", "REPEAT", "FOR", "BREAK", "CONTINUE", "BEGIN");
     private static Set<String> OPERADORES_RELACIONAIS = Set.of("=", "<>", "<", "<=", ">", ">=");
@@ -41,6 +48,7 @@ public class AnalisadorSintatico {
     }
 
     private void registrarErroSintatico(Token t, String texto) {
+        errosSintaticos++;
         erros.add(new Mensagem(t.getInicio(), t.getFim(), t.getLinha(), t.getColuna(), Severidade.ERRO, texto, "Erro Sintático"));
     }
 
@@ -126,83 +134,263 @@ public class AnalisadorSintatico {
         return true;
     }
 
-    // fator -> '(' expr ')' | ID varResto | NUM | LITERAL
-    private void fator() {
+    private void inserirSimbolo(Token t, Categoria categoria, Tipo tipo){
+        Simbolo simbolo = new Simbolo(t.getLexema(), categoria, tipo, t.getLinha());
+        simbolo.setDeclaracao(t);
+        if(!tabelaSimbolo.inserir(simbolo)){
+            registrarErroSemantico(t, "'" + t.getLexema() + "' já declarado");
+        }
+    }
+
+    private void verificarAtribuicao(Token ref, Tipo destino, Tipo origem){
+        if(!RegrasTipo.atribuivel(destino, origem)){
+            registrarErroSemantico(ref, "tipos incompatíveis: esperado " + destino + ", encontrado " + origem);
+        }
+    }
+
+    private void exigirInteiro(Token ref, Tipo t, String texto){
+        if(t != Tipo.ERRO && t != Tipo.INTEGER){
+            registrarErroSemantico(ref, texto + " deve ser INTEGER, encontrado " + t);
+        }
+    }
+
+    private Tipo aplicarAritmetico(Token op, Tipo a, Tipo b){
+        Tipo r = RegrasTipo.aritmetico(op.getLexema(), a, b);
+        if(r == null){
+            registrarErroSemantico(op, "operador '" + op.getLexema() + "' não se aplica a " + a + " e " + b);
+            return Tipo.ERRO;
+        }
+        return r;
+    }
+
+    // tipo do campo "campo" de um valor de tipo "base"
+    private Tipo campoDe(Tipo base, Token campo){
+        if(base == Tipo.ERRO){
+            return Tipo.ERRO;
+        }
+        if(!base.ehRegistro()){
+            registrarErroSemantico(campo, "valor do tipo " + base + " não possui campos");
+            return Tipo.ERRO;
+        }
+        Tipo t = base.campo(campo.getLexema());
+        if(t == null){
+            registrarErroSemantico(campo, "o registro '" + base + "' não tem o campo '" + campo.getLexema() + "'");
+            return Tipo.ERRO;
+        }
+        return t;
+    }
+
+    // chamada f(args): devolve o tipo de retorno (VAZIO para procedimento)
+    private Tipo chamada(Token id, Simbolo s){
+        avancaToken();                          // consome '('
+        List<Tipo> argumentos = parametros2();
+        match(")");
+        if(s == null){
+            return Tipo.ERRO;                   // 'não declarado' já foi reportado por quem chamou
+        }
+        if(s.getCategoria() != Categoria.PROCEDIMENTO && s.getCategoria() != Categoria.FUNCAO){
+            registrarErroSemantico(id, "'" + id.getLexema() + "' é " + s.getCategoria() + " e não pode ser chamado");
+            return Tipo.ERRO;
+        }
+        List<Tipo> esperados = s.getParametros();
+        if(esperados.size() != argumentos.size()){
+            registrarErroSemantico(id, "'" + id.getLexema() + "' espera " + esperados.size()
+                + " argumento(s), recebeu " + argumentos.size());
+        }else{
+            for(int i = 0; i < esperados.size(); i++){
+                if(!RegrasTipo.atribuivel(esperados.get(i), argumentos.get(i))){
+                    registrarErroSemantico(id, "argumento " + (i + 1) + " de '" + id.getLexema()
+                        + "': esperado " + esperados.get(i) + ", encontrado " + argumentos.get(i));
+                }
+            }
+        }
+        return s.getCategoria() == Categoria.FUNCAO ? s.getTipo() : Tipo.VAZIO;
+    }
+
+    private void condicao(Token palavra){
+        Tipo t = expr();
+        if(t != Tipo.ERRO && t != Tipo.BOOLEAN){
+            registrarErroSemantico(palavra, "condição deve ser BOOLEAN, encontrado " + t);
+        }
+    }
+
+    // fator -> '(' expr ')' | ID varResto | ID '(' parametros2 ')' | NUM | LITERAL
+    private Tipo fator() {
         if (verificarTipo("(")) {
             avancaToken();
-            expr();
+            Tipo tipoExpr = expr();
             match(")");
+
+            return tipoExpr;
         } else if (verificarTipo("ID")) {
+            Token id = devolveTokenAtual();
             avancaToken();
-            varResto();
-        } else if (verificarTipo("NUM") || verificarTipo("LITERAL")) {
+
+            Simbolo simbolo = tabelaSimbolo.buscar(id.getLexema());
+
+            if(simbolo == null){
+                registrarErroSemantico(id, "'" + id.getLexema() + "' não declarado");
+                if(verificarTipo("(")){
+                    chamada(id, null);          // consome a chamada para não gerar erro sintático
+                    return Tipo.ERRO;
+                }
+                return varResto(Tipo.ERRO);
+            }
+
+            simbolo.marcarUsado();
+
+            if(verificarTipo("(")){             // chamada de função dentro de expressão
+                Tipo r = chamada(id, simbolo);
+                if(simbolo.getCategoria() == Categoria.PROCEDIMENTO){
+                    registrarErroSemantico(id, "procedimento '" + id.getLexema() + "' não devolve valor");
+                    return Tipo.ERRO;
+                }
+                return r;
+            }
+
+            Categoria c = simbolo.getCategoria();
+            if(c != Categoria.VARIAVEL && c != Categoria.PARAMETRO && c != Categoria.CONSTANTE){
+                registrarErroSemantico(id, "'" + id.getLexema() + "' é " + c + " e não pode ser usado como valor");
+                return varResto(Tipo.ERRO);
+            }
+
+            return varResto(simbolo.getTipo());
+        } else if (verificarTipo("NUM")) {
+            Token num = devolveTokenAtual();
             avancaToken();
+
+            if (num.getLexema().contains(".")) {
+                return Tipo.REAL;
+            }
+
+            return Tipo.INTEGER;
+
+            } else if (verificarTipo("LITERAL")) {
+                Token literal = devolveTokenAtual();
+                avancaToken();
+
+                if (literal.getAtributo().length() == 1){
+                    return Tipo.CHAR;
+                }
+
+                return Tipo.STRING;
         } else {
             reportarErro("esperado uma expressão, encontrado " + descricaoAtual());
             sincronizar();
         }
+
+        return Tipo.ERRO;
     }
 
     // varResto -> '[' exprOp ']' | '.' ID | vazio
-    private void varResto() {
+    private Tipo varResto(Tipo base) {
         if (verificarTipo("[")) {
+            Token abre = devolveTokenAtual();
             avancaToken();
-            exprOp();
+            Tipo indice = exprOp();
             match("]");
-        } else if (verificarTipo(".")) {
+            exigirInteiro(abre, indice, "índice");
+
+            if (base == Tipo.ERRO){
+                return Tipo.ERRO;
+            }
+
+            if (base == Tipo.STRING){
+                return Tipo.CHAR;
+            }
+
+            registrarErroSemantico(abre, "valor do tipo " + base + " não pode ser indexado");
+            return Tipo.ERRO;
+
+        }else if (verificarTipo(".")) {
             avancaToken();
-            match("ID");
+            Token campo = devolveTokenAtual();
+            if(!match("ID")){
+                return Tipo.ERRO;
+            }
+            return campoDe(base, campo);
         }
-        // vazio: não consome nada
+
+        return base;
     }
 
     // unario -> ('+' | '-')? fator
-    private void unario() {
+    private Tipo unario() {
+        Token sinal = null;
         if (verificarTipo("+") || verificarTipo("-")) {
+            sinal = devolveTokenAtual();
             avancaToken();
         }
-        fator();
+        Tipo t = fator();
+        if (sinal != null && t != Tipo.ERRO && !t.ehNumerico()) {
+            registrarErroSemantico(sinal, "sinal '" + sinal.getLexema() + "' exige INTEGER ou REAL, encontrado " + t);
+            return Tipo.ERRO;
+        }
+        return t;
     }
 
     // termo -> unario (('*' | '/') unario)*
-    private void termo() {
-        unario();
+    private Tipo termo() {
+        Tipo tipoTermo = unario();
         while (verificarTipo("*") || verificarTipo("/")) {
+            Token op = devolveTokenAtual();
             avancaToken();
-            unario();
+            Tipo direito = unario();
+            tipoTermo = aplicarAritmetico(op, tipoTermo, direito);
         }
+
+        return tipoTermo;
     }
 
     // exprOp -> termo (('+' | '-') termo)*
-    private void exprOp() {
-        termo();
+    private Tipo exprOp() {
+        Tipo tipoExprOp = termo();
         while (verificarTipo("+") || verificarTipo("-")) {
+            Token op = devolveTokenAtual();
             avancaToken();
-            termo();
+            Tipo direito = termo();
+            tipoExprOp = aplicarAritmetico(op, tipoExprOp, direito);
         }
+
+        return tipoExprOp;
     }
 
-    // exprComp -> exprOp (operadorRelacional exprOp)*
-    private void exprComp() {
-        exprOp();
+    // exprComp -> exprOp (operadorRelacional exprOp)*   : o resultado é sempre BOOLEAN
+    private Tipo exprComp() {
+        Tipo tipoComp = exprOp();
         while (pertence(OPERADORES_RELACIONAIS)) {
+            Token op = devolveTokenAtual();
             avancaToken();
-            exprOp();
+            Tipo direito = exprOp();
+            if (!RegrasTipo.comparavel(tipoComp, direito)) {
+                registrarErroSemantico(op, "não é possível comparar " + tipoComp + " com " + direito);
+            }
+            tipoComp = Tipo.BOOLEAN;
         }
+
+        return tipoComp;
     }
 
     // expr -> exprComp (('OU' | 'E') exprComp)*
-    private void expr() {
+    private Tipo expr() {
         if (!entrar()) {
             profundidade--;
-            return;
+            return Tipo.ERRO;
         }
-        exprComp();
+        Tipo tipoExpr = exprComp();
         while (verificarTipo("OU") || verificarTipo("E")) {
+            Token op = devolveTokenAtual();
             avancaToken();
-            exprComp();
+            Tipo direito = exprComp();
+            boolean esqOk = tipoExpr == Tipo.ERRO || tipoExpr == Tipo.BOOLEAN;
+            boolean dirOk = direito == Tipo.ERRO || direito == Tipo.BOOLEAN;
+            if (!esqOk || !dirOk) {
+                registrarErroSemantico(op, "operador '" + op.getLexema().toUpperCase() + "' exige operandos BOOLEAN");
+            }
+            tipoExpr = Tipo.BOOLEAN;
         }
         profundidade--;
+        return tipoExpr;
     }
 
     // bloco -> 'BEGIN' instrucoes 'END' ';'
@@ -251,8 +439,9 @@ public class AnalisadorSintatico {
             avancaToken();
             instResto(id);
         } else if (verificarTipo("IF")) {
+            Token palavra = devolveTokenAtual();
             avancaToken();
-            expr();
+            condicao(palavra);
             match("THEN");
             inst();
             if (verificarTipo("ELSE")) {   // ELSE pertence ao IF mais próximo
@@ -260,31 +449,58 @@ public class AnalisadorSintatico {
                 inst();
             }
         } else if (verificarTipo("WHILE")) {
+            Token palavra = devolveTokenAtual();
             avancaToken();
-            expr();
+            condicao(palavra);
             match("DO");
+            lacos++;
             inst();
+            lacos--;
         } else if (verificarTipo("REPEAT")) {
+            Token palavra = devolveTokenAtual();
             avancaToken();
+            lacos++;
             instrucoes();
+            lacos--;
             match("UNTIL");
-            expr();
+            condicao(palavra);
             match(";");
         } else if (verificarTipo("FOR")) {
+            Token palavra = devolveTokenAtual();
             avancaToken();
-            match("ID");
+            Token controle = devolveTokenAtual();
+            if (match("ID")) {
+                Simbolo s = tabelaSimbolo.buscar(controle.getLexema());
+                if (s == null) {
+                    registrarErroSemantico(controle, "'" + controle.getLexema() + "' não declarado");
+                } else {
+                    s.marcarUsado();
+                    boolean variavel = s.getCategoria() == Categoria.VARIAVEL || s.getCategoria() == Categoria.PARAMETRO;
+                    if (!variavel) {
+                        registrarErroSemantico(controle, "'" + controle.getLexema() + "' não é uma variável");
+                    } else {
+                        exigirInteiro(controle, s.getTipo(), "variável do FOR");
+                    }
+                }
+            }
             match(":=");
-            expr();
+            exigirInteiro(palavra, expr(), "valor inicial do FOR");
             if (verificarTipo("TO") || verificarTipo("DOWNTO")) {
                 avancaToken();
             } else {
                 reportarErro("esperado 'TO' ou 'DOWNTO', encontrado " + descricaoAtual());
             }
-            expr();
+            exigirInteiro(palavra, expr(), "limite do FOR");
             match("DO");
+            lacos++;
             inst();
+            lacos--;
         } else if (verificarTipo("BREAK") || verificarTipo("CONTINUE")) {
+            Token palavra = devolveTokenAtual();
             avancaToken();
+            if (lacos == 0) {
+                registrarErroSemantico(palavra, "'" + palavra.getLexema().toUpperCase() + "' fora de um laço");
+            }
             match(";");
         } else if (verificarTipo("BEGIN")) {
             bloco();
@@ -293,29 +509,72 @@ public class AnalisadorSintatico {
         }
     }
 
+    // tipoDestino: o que pode aparecer à esquerda de ':='
+    private Tipo tipoDestino(Token id, Simbolo s){
+        if(s == null){
+            return Tipo.ERRO;
+        }
+        switch(s.getCategoria()){
+            case VARIAVEL:
+            case PARAMETRO:
+                return s.getTipo();
+            case CONSTANTE:
+                registrarErroSemantico(id, "'" + id.getLexema() + "' é constante e não recebe atribuição");
+                return Tipo.ERRO;
+            case FUNCAO:
+                if(s == subprogramaAtual){
+                    retornoAtribuido = true;
+                    return s.getTipo();
+                }
+                registrarErroSemantico(id, "só é possível atribuir ao nome da função '" + id.getLexema() + "' dentro dela");
+                return Tipo.ERRO;
+            default:
+                registrarErroSemantico(id, "'" + id.getLexema() + "' é " + s.getCategoria() + " e não recebe atribuição");
+                return Tipo.ERRO;
+        }
+    }
+
     // instResto: o que vem depois de "ID" no começo de uma instrução
     private void instResto(Token id) {
+        Simbolo s = tabelaSimbolo.buscar(id.getLexema());
+        if (s == null) {
+            registrarErroSemantico(id, "'" + id.getLexema() + "' não declarado");
+        } else {
+            s.marcarUsado();
+        }
+
         if (verificarTipo(":=")) {               // x := expr ;
             avancaToken();
-            expr();
+            Tipo destino = tipoDestino(id, s);
+            verificarAtribuicao(id, destino, expr());
             match(";");
         } else if (verificarTipo("[")) {         // v[i] := expr ;
+            Token abre = devolveTokenAtual();
             avancaToken();
-            expr();
+            Tipo indice = expr();
             match("]");
             match(":=");
-            expr();
+            exigirInteiro(abre, indice, "índice");
+            Tipo destino = tipoDestino(id, s);
+            if (destino == Tipo.STRING) {
+                destino = Tipo.CHAR;
+            } else if (destino != Tipo.ERRO) {
+                registrarErroSemantico(abre, "valor do tipo " + destino + " não pode ser indexado");
+                destino = Tipo.ERRO;
+            }
+            verificarAtribuicao(id, destino, expr());
             match(";");
         } else if (verificarTipo(".")) {         // r.campo := expr ;
             avancaToken();
-            match("ID");
+            Token campo = devolveTokenAtual();
+            boolean temCampo = match("ID");
             match(":=");
-            expr();
+            Tipo base = tipoDestino(id, s);
+            Tipo destino = temCampo ? campoDe(base, campo) : Tipo.ERRO;
+            verificarAtribuicao(id, destino, expr());
             match(";");
         } else if (verificarTipo("(")) {         // f(a, b) ;
-            avancaToken();
-            parametros2();
-            match(")");
+            chamada(id, s);
             match(";");
         } else if (verificarTipo(";")) {         // só o identificador: não tem efeito
             avancaToken();
@@ -327,14 +586,16 @@ public class AnalisadorSintatico {
     }
 
     // parametros2 -> (expr (',' expr)*)?   argumentos de uma chamada
-    private void parametros2() {
+    private List<Tipo> parametros2() {
+        List<Tipo> tipos = new ArrayList<>();
         if (pertence(INICIO_EXPRESSAO)) {
-            expr();
+            tipos.add(expr());
             while (verificarTipo(",")) {
                 avancaToken();
-                expr();
+                tipos.add(expr());
             }
         }
+        return tipos;
     }
 
     private Tipo tipo(){
@@ -359,10 +620,17 @@ public class AnalisadorSintatico {
 
             return Tipo.STRING;
         }else if(verificarTipo("ID")){
+            Token nome = devolveTokenAtual();
             panico = false;
             avancaToken();
 
-            return Tipo.ERRO;  //Provisório
+            Simbolo s = tabelaSimbolo.buscar(nome.getLexema());
+            if(s == null || s.getCategoria() != Categoria.TIPO){
+                registrarErroSemantico(nome, "tipo '" + nome.getLexema() + "' não declarado");
+                return Tipo.ERRO;
+            }
+            s.marcarUsado();
+            return s.getTipo();
         }
 
         reportarErro("esperado um tipo (INTEGER, REAL, CHAR, STRING ou ID), encontrado " + descricaoAtual());
@@ -384,7 +652,8 @@ public class AnalisadorSintatico {
         return nomes;
     }
 
-    private void declVar(Categoria categoria){
+    // campos != null: declara campos de um registro; senão insere símbolos de categoria
+    private List<Tipo> declVar(Categoria categoria, Map<String, Tipo> campos){
         List<Token> nomes = new ArrayList<>();
         Token tokenAtual = devolveTokenAtual();
 
@@ -395,55 +664,81 @@ public class AnalisadorSintatico {
         nomes.addAll(conjuntoIds());
         match(":");
         Tipo tipoAtual = tipo();
+        List<Tipo> tipos = new ArrayList<>();
 
         for(Token t : nomes){
-            if(categoria != null){
-                Simbolo simbolo = new Simbolo(t.getLexema(), categoria, tipoAtual, t.getLinha());
-
-                if(!tabelaSimbolo.inserir(simbolo)){
-                    registrarErroSemantico(t,  t.getLexema() + " já declarado");
+            tipos.add(tipoAtual);
+            if(campos != null){
+                if(campos.putIfAbsent(t.getLexema().toUpperCase(), tipoAtual) != null){
+                    registrarErroSemantico(t, "campo '" + t.getLexema() + "' já declarado");
                 }
+            }else{
+                inserirSimbolo(t, categoria, tipoAtual);
             }
         }
 
         match(";");
+        return tipos;
     }
 
-    private void declVarList(Categoria categoria){
+    private List<Tipo> declVarList(Categoria categoria, Map<String, Tipo> campos){
+        List<Tipo> tipos = new ArrayList<>();
         while(verificarTipo("ID")){
-            declVar(categoria);
+            tipos.addAll(declVar(categoria, campos));
         }
+        return tipos;
     }
 
     private void declaracaoVariavel(){
         if(verificarTipo("VAR")){
             match("VAR");
-            declVarList(Categoria.VARIAVEL);
+            declVarList(Categoria.VARIAVEL, null);
         }
     }
 
-    private void corpoTipo(){
+    private Tipo corpoTipo(Token nome){
         if(verificarTipo("(")){
             match("(");
-            match("ID");
-            conjuntoIds();
+            List<Token> itens = new ArrayList<>();
+            Token primeiro = devolveTokenAtual();
+            if(match("ID")){
+                itens.add(primeiro);
+            }
+            itens.addAll(conjuntoIds());
             match(")");
+
+            List<String> nomes = new ArrayList<>();
+            for(Token t : itens){
+                nomes.add(t.getLexema());
+            }
+            Tipo tipoEnum = Tipo.enumeracao(nome.getLexema(), nomes);
+            for(Token t : itens){
+                inserirSimbolo(t, Categoria.CONSTANTE, tipoEnum);
+            }
+            return tipoEnum;
         }else if(verificarTipo("RECORD")){
             match("RECORD");
-            declVarList(null);
+            Map<String, Tipo> campos = new LinkedHashMap<>();
+            declVarList(null, campos);
             match("END");
+            return Tipo.registro(nome.getLexema(), campos);
         }else{
             reportarErro("esperado '(' ou RECORD, encontrado " + descricaoAtual());
             sincronizar();
+            return Tipo.ERRO;
         }
     }
 
     private void declTipoList(){
         while(verificarTipo("ID")){
+            Token nome = devolveTokenAtual();
             match("ID");
             match("=");
-            corpoTipo();
+            Tipo novo = corpoTipo(nome);
             match(";");
+            if(novo != Tipo.ERRO){
+                inserirSimbolo(nome, Categoria.TIPO, novo);
+            }
         }
     }
 
@@ -454,27 +749,39 @@ public class AnalisadorSintatico {
         }
     }
 
-    private void declConsResto(){
+    private void declConsResto(Token nome){
+        Tipo declarado = null;
+        Tipo doValor;
+
         if(verificarTipo(":")){
             match(":");
-            tipo();
+            declarado = tipo();
             match("=");
-            valor();
+            doValor = valor();
             match(";");
         }else if(verificarTipo("=")){
             match("=");
-            valor();
+            doValor = valor();
             match(";");
         }else{
             reportarErro("Esperava : ou = e encontrou " + descricaoAtual());
             sincronizar();
+            return;
         }
+
+        Tipo tipoFinal = doValor;
+        if(declarado != null){
+            verificarAtribuicao(nome, declarado, doValor);
+            tipoFinal = declarado;
+        }
+        inserirSimbolo(nome, Categoria.CONSTANTE, tipoFinal);
     }
 
     private void declConsList(){
         while(verificarTipo("ID")){
+            Token nome = devolveTokenAtual();
             match("ID");
-            declConsResto();
+            declConsResto(nome);
         }
     }
 
@@ -485,53 +792,67 @@ public class AnalisadorSintatico {
         }
     }
 
-    private void valor(){
-        unario();
+    private Tipo valor(){
+        return unario();
     }
 
-    private void parametros(){
-        declVarList(Categoria.PARAMETRO);
+    private List<Tipo> parametros(){
+        return declVarList(Categoria.PARAMETRO, null);
     }
 
     private void declProc(){
         if(verificarTipo("PROCEDURE")){
             match("PROCEDURE");
             Token tokenNome = devolveTokenAtual();
-            tabelaSimbolo.abrirEscopo();
-
-            if(match("ID")){
-                if(!tabelaSimbolo.inserirNoGlobal(new Simbolo(tokenNome.getLexema(), Categoria.PROCEDIMENTO, Tipo.VAZIO, tokenNome.getLinha()))){
-                    registrarErroSemantico(tokenNome, tokenNome.getLexema() + " já declarado");
-                }
-            }
-
+            boolean temNome = match("ID");
+            tabelaSimbolo.abrirEscopo(tokenNome.getLexema());
             match("(");
-            parametros();
+            List<Tipo> tiposParametros = parametros();
             match(")");
             match(";");
+
+            Simbolo simbolo = new Simbolo(tokenNome.getLexema(), Categoria.PROCEDIMENTO, Tipo.VAZIO, tokenNome.getLinha());
+            simbolo.setParametros(tiposParametros);
+            simbolo.setDeclaracao(tokenNome);
+            if(temNome && !tabelaSimbolo.inserirNoGlobal(simbolo)){
+                registrarErroSemantico(tokenNome, "'" + tokenNome.getLexema() + "' já declarado");
+            }
+            subprogramaAtual = simbolo;
+
             declaracaoVariavel();
             bloco();
 
-            tabelaSimbolo.fecharEscopo();
+            subprogramaAtual = null;
+            avisarNaoUsados(tabelaSimbolo.fecharEscopo());
         }else if(verificarTipo("FUNCTION")){
             match("FUNCTION");
             Token tokenNome = devolveTokenAtual();
-            tabelaSimbolo.abrirEscopo();
-            boolean bool = match("ID");
+            boolean temNome = match("ID");
+            tabelaSimbolo.abrirEscopo(tokenNome.getLexema());
             match("(");
-            parametros();
+            List<Tipo> tiposParametros = parametros();
             match(")");
             match(":");
             Tipo tipoFuncao = tipo();
             match(";");
-            if(bool){
-                if(!tabelaSimbolo.inserirNoGlobal(new Simbolo(tokenNome.getLexema(), Categoria.FUNCAO, tipoFuncao, tokenNome.getLinha()))){
-                    registrarErroSemantico(tokenNome, tokenNome.getLexema() + " já declarado");
-                }
+
+            Simbolo simbolo = new Simbolo(tokenNome.getLexema(), Categoria.FUNCAO, tipoFuncao, tokenNome.getLinha());
+            simbolo.setParametros(tiposParametros);
+            simbolo.setDeclaracao(tokenNome);
+            if(temNome && !tabelaSimbolo.inserirNoGlobal(simbolo)){
+                registrarErroSemantico(tokenNome, "'" + tokenNome.getLexema() + "' já declarado");
             }
+            subprogramaAtual = simbolo;
+            retornoAtribuido = false;
+
             declaracaoVariavel();
             bloco();
-            tabelaSimbolo.fecharEscopo();
+
+            if(temNome && !retornoAtribuido){
+                registrarAviso(tokenNome, "função '" + tokenNome.getLexema() + "' nunca recebe valor de retorno");
+            }
+            subprogramaAtual = null;
+            avisarNaoUsados(tabelaSimbolo.fecharEscopo());
         }else{
             reportarErro("Esperado PROCEDURE ou FUNCTION, encontrado " + descricaoAtual());
             sincronizar();
@@ -560,10 +881,26 @@ public class AnalisadorSintatico {
         instrucoes();
         match("END");
         match(".");
+        avisarNaoUsados(tabelaSimbolo.escopoAtual());
         // Exigência extra: nada pode sobrar depois do '.'
         if (!ehFim()) {
             reportarErro("texto inesperado depois do fim do programa");
         }
+    }
+
+    private void avisarNaoUsados(Collection<Simbolo> escopo){
+        if(errosSintaticos > 0){
+            return;
+        }
+        for(Simbolo s : escopo){
+            if(s.getCategoria() == Categoria.VARIAVEL && !s.foiUsado() && s.getDeclaracao() != null){
+                registrarAviso(s.getDeclaracao(), "variável '" + s.getNome() + "' declarada e nunca usada");
+            }
+        }
+    }
+
+    public List<Simbolo> getSimbolos() {
+        return tabelaSimbolo.getHistorico();
     }
 
     public List<Mensagem> analisar() {

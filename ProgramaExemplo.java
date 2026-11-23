@@ -10,6 +10,8 @@ public final class ProgramaExemplo {
       var a, b, contador : integer;
           al : aluno;
           d : dia;
+          a : integer;
+          w : inteiro;
       const limite = 5;
       { comentario de bloco }
       begin
@@ -28,6 +30,15 @@ public final class ProgramaExemplo {
       c := 'texto sem fim;
       b := 3 @ 4;
       b := 12abc;
+
+      x := 1;
+      limite := 10;
+      a := al;
+      al.idade := 3;
+      a.nota := 1;
+      d := sab;
+      while a do
+        a := a - 1;
     end.
         """;
 }
