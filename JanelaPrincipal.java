@@ -7,7 +7,7 @@ import javax.swing.text.BadLocationException;
 
 public final class JanelaPrincipal implements VisaoEditor, VisaoResultados {
     private static final int ATRASO_ANALISE_MS = 150;
-    private final JFrame janela = new JFrame("Pascalino IDE — analisador léxico");
+    private final JFrame janela = new JFrame("Pascalino IDE");
     private final JTextArea editor = new JTextArea();
     private final DefaultListModel<Mensagem> modeloMensagens = new DefaultListModel<>();
     private final JList<Mensagem> listaMensagens = new JList<>(modeloMensagens);
